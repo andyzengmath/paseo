@@ -1,0 +1,60 @@
+diff --git a/packages/app/e2e/browser/import-session-flow.spec.ts b/packages/app/e2e/browser/import-session-flow.spec.ts
+index 8b16115f3..e055ccb23 100644
+--- a/packages/app/e2e/browser/import-session-flow.spec.ts
++++ b/packages/app/e2e/browser/import-session-flow.spec.ts
+@@ -735,3 +735,55 @@ async function seedClaudeSessions(input: {
+   }
+   return newest;
+ }
++
++test("PR recording of selected and filtered bulk imports", async ({ page, e2eWorkerClient }, testInfo) => {
++  test.setTimeout(240_000);
++  const projectIds = async () => new Set(
++    (await e2eWorkerClient.fetchWorkspaces()).entries.map((workspace) => workspace.projectId),
++  );
++  const before = await projectIds();
++  const flow = new ImportSessionFlow(page);
++  for (const width of [390, 1280]) {
++    await flow.openWorkspace(scenario.project.workspaceId, { width, height: 844 });
++    await flow.openGlobally();
++    await page.getByTestId("import-session-filter-trigger").click();
++    await page.getByText(/^Claude( Code)?$/).last().click();
++    await expect(page.getByTestId("import-session-filter-trigger")).toContainText("Claude");
++    await page.getByTestId("import-session-search").fill("Root session");
++    await expect(page.getByTestId("import-session-session-claude-fixture-custom-title")).toHaveCount(0);
++    const ids = width === 390 ? ["01", "02"] : ["03", "04"];
++    const captureSheet = async (step: string) => {
++      await page.screenshot({ path: testInfo.outputPath(`bulk-${width}-${step}.png`) });
++    };
++    const check = (id: string) => page.getByTestId(`import-session-check-claude-fixture-root-${id}`);
++    await expect(check(ids[0]!)).toBeVisible();
++    await captureSheet("before");
++    await check(ids[0]!).click();
++    await expect(page.getByText("1 selected", { exact: true })).toBeVisible();
++    await captureSheet("one");
++    await check(ids[1]!).click();
++    await expect(page.getByText("2 selected", { exact: true })).toBeVisible();
++    await captureSheet("two");
++    await page.getByTestId("import-session-import-selected").click();
++    await expect(page.getByText("Imported: 2", { exact: true })).toBeVisible({ timeout: 60_000 });
++    await expect(check(ids[0]!)).toHaveCount(0);
++    await expect(check(ids[1]!)).toHaveCount(0);
++    await captureSheet("selected");
++    if (width === 1280) {
++      await expect(page.getByTestId("import-session-load-more")).toHaveCount(1);
++      await page.getByTestId("import-session-import-all").click();
++      await page.getByText(/^Importing\.\.\. \d+ processed$/).waitFor();
++      await captureSheet("progress");
++      await expect(page.getByText("Imported: 16", { exact: true })).toBeVisible({ timeout: 90_000 });
++      await expect(check("05")).toHaveCount(0);
++      await captureSheet("all");
++      await page.getByTestId("import-session-search").fill("");
++      await expect(page.getByTestId("import-session-session-claude-fixture-custom-title")).toBeVisible();
++      await expect(page.locator('[data-testid^="import-session-session-claude-fixture-root-"]')).toHaveCount(0);
++    }
++    await flow.close();
++  }
++  for (const project of await projectIds()) {
++    if (!before.has(project)) await e2eWorkerClient.removeProject(project);
++  }
++});
