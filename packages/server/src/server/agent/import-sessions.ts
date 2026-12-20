@@ -189,6 +189,7 @@ export async function listImportableProviderSessions(
     .map((descriptor) =>
       toRecentProviderSessionDescriptorPayload(descriptor, {
         providerLabel: providerSnapshotManager.getProviderLabel(descriptor.provider),
+        sessionStoreProviderId: sessionStoreId(agentManager, descriptor.provider),
       }),
     );
 

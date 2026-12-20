@@ -147,6 +147,29 @@ describe("runImportBatch", () => {
     expect(imported).toEqual(["thread-1", "older"]);
   });
 
+  it("imports one copy per native store even when profiles list identical handles", async () => {
+    const imported: string[] = [];
+    const result = await runImportBatch({
+      client: { fetchRecentProviderSessions: vi.fn() },
+      entries: [
+        entry({ providerId: "codex" }),
+        entry({ providerId: "work", sessionStoreProviderId: "codex" }),
+        entry({ providerId: "other" }),
+      ],
+      providers: [],
+      cwd: null,
+      query: "",
+      importOne: async (row) => {
+        imported.push(row.providerId);
+      },
+      onProgress: vi.fn(),
+    });
+
+    expect(imported).toEqual(["codex", "other"]);
+    expect(result.imported).toBe(2);
+    expect(result.failedEntries).toEqual([]);
+  });
+
   it("continues after an item failure, keeping just that entry for retry", async () => {
     const first = entry();
     const failed = entry({ providerHandleId: "bad" });

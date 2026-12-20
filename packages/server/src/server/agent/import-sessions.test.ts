@@ -1636,14 +1636,14 @@ async function codexProfiles() {
   return { manager, providers, storage, clients: state.clients, owner, cwd, logger };
 }
 
-test("Codex profiles filter imports only within the same home", async () => {
+test("Codex profiles identify and filter shared sessions only within the same home", async () => {
   const { manager, providers, storage, cwd } = await codexProfiles();
-  const list = async (provider: string) => {
+  const list = async (provider: string, sessionId: string) => {
     vi.spyOn(manager, "listImportableSessions").mockResolvedValue(
       makeImportableSessionsResult([
         makeImportableSession({
           provider,
-          sessionId: "thread",
+          sessionId,
           cwd,
           lastActivityAt: "2026-04-30T10:00:00Z",
         }),
@@ -1656,8 +1656,13 @@ test("Codex profiles filter imports only within the same home", async () => {
       providerSnapshotManager: providers,
     });
   };
-  expect((await list("other")).entries).toHaveLength(1);
-  expect((await list("work")).filteredAlreadyImportedCount).toBe(1);
+  const independent = await list("other", "thread");
+  expect(independent.entries).toHaveLength(1);
+  expect(independent.entries[0]).not.toHaveProperty("sessionStoreProviderId");
+  expect((await list("work", "thread")).filteredAlreadyImportedCount).toBe(1);
+  expect((await list("work", "fresh")).entries).toMatchObject([
+    { providerId: "work", providerHandleId: "fresh", sessionStoreProviderId: "codex" },
+  ]);
 });
 
 test("Codex profiles reject a stale import selection from the same home", async () => {

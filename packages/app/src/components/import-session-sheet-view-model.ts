@@ -82,6 +82,11 @@ export function getSessionRowKey(entry: FetchRecentProviderSessionEntry): string
   return `${entry.providerId}:${entry.providerHandleId}`;
 }
 
+// Profiles remain separate rows, but only one can own a given native session.
+export function getSessionImportKey(entry: FetchRecentProviderSessionEntry): string {
+  return `${entry.sessionStoreProviderId ?? entry.providerId}\0${entry.providerHandleId}`;
+}
+
 export function aggregateSessionEntries(
   queries: ReadonlyArray<SessionsQueryResult>,
 ): FetchRecentProviderSessionEntry[] {

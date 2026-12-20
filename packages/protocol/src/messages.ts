@@ -1223,6 +1223,8 @@ export type AgentStreamEventPayload = z.infer<typeof AgentStreamEventPayloadSche
 
 export const RecentProviderSessionDescriptorPayloadSchema = z.object({
   providerId: z.string(),
+  /** When this profile shares another provider's native session store. */
+  sessionStoreProviderId: z.string().optional(),
   providerLabel: z.string(),
   providerHandleId: z.string(),
   cwd: z.string(),

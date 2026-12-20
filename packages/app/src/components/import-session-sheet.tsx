@@ -50,6 +50,7 @@ import {
   type DirectoryProject,
   formatDirectoryLabel,
   getPromptPreview,
+  getSessionImportKey,
   getSessionRowKey,
   getSessionTitle,
   hasMoreSessions,
@@ -389,7 +390,7 @@ function ImportSessionSheetRow({
   /** The row's directory, shown only when rows can come from more than one. */
   folder: string | null;
   checked: boolean;
-  onToggle: (key: string) => void;
+  onToggle: (entry: FetchRecentProviderSessionEntry) => void;
   onImportSession: (entry: FetchRecentProviderSessionEntry) => void;
 }) {
   const { theme } = useUnistyles();
@@ -404,7 +405,7 @@ function ImportSessionSheetRow({
   const handlePress = useCallback(() => {
     onImportSession(entry);
   }, [entry, onImportSession]);
-  const handleToggle = useCallback(() => onToggle(getSessionRowKey(entry)), [entry, onToggle]);
+  const handleToggle = useCallback(() => onToggle(entry), [entry, onToggle]);
   const pressableStyle = useCallback(
     ({ pressed, hovered = false }: PressableStateCallbackType & { hovered?: boolean }) => [
       styles.row,
@@ -500,7 +501,7 @@ function SessionRows({
   disabled,
   importingSessionKey,
   resolveFolder,
-  selectedKeys,
+  isSelected,
   onToggle,
   onImportSession,
 }: {
@@ -515,8 +516,8 @@ function SessionRows({
   disabled: boolean;
   importingSessionKey: string | null;
   resolveFolder: (entry: FetchRecentProviderSessionEntry) => string | null;
-  selectedKeys: ReadonlySet<string>;
-  onToggle: (key: string) => void;
+  isSelected: (entry: FetchRecentProviderSessionEntry) => boolean;
+  onToggle: (entry: FetchRecentProviderSessionEntry) => void;
   onImportSession: (entry: FetchRecentProviderSessionEntry) => void;
 }) {
   // Keep short results content-sized; only long lists need a bounded viewport.
@@ -530,20 +531,12 @@ function SessionRows({
         disabled={disabled}
         importing={importingSessionKey === getSessionRowKey(entry)}
         folder={resolveFolder(entry)}
-        checked={selectedKeys.has(getSessionRowKey(entry))}
+        checked={isSelected(entry)}
         onToggle={onToggle}
         onImportSession={onImportSession}
       />
     ),
-    [
-      serverId,
-      disabled,
-      importingSessionKey,
-      resolveFolder,
-      selectedKeys,
-      onToggle,
-      onImportSession,
-    ],
+    [serverId, disabled, importingSessionKey, resolveFolder, isSelected, onToggle, onImportSession],
   );
   const renderItem = useCallback(
     (item: FetchRecentProviderSessionEntry) => (
@@ -837,10 +830,15 @@ export function ImportSessionSheet({
     },
   });
 
-  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
+  const [selectedProfiles, setSelectedProfiles] = useState<ReadonlyMap<string, string>>(new Map());
+  const isSelected = useCallback(
+    (entry: FetchRecentProviderSessionEntry) =>
+      selectedProfiles.get(getSessionImportKey(entry)) === entry.providerId,
+    [selectedProfiles],
+  );
   const selectedEntries = useMemo(
-    () => visibleEntries.filter((entry) => selectedKeys.has(getSessionRowKey(entry))),
-    [visibleEntries, selectedKeys],
+    () => visibleEntries.filter(isSelected),
+    [visibleEntries, isSelected],
   );
   const [completed, setCompleted] = useState(0);
   const activeBatch = useRef<AbortController | null>(null);
@@ -855,7 +853,10 @@ export function ImportSessionSheet({
         importOne,
         onProgress: setCompleted,
       });
-      void queryClient.invalidateQueries({ queryKey: ["recent-provider-sessions", serverId] });
+      // Invalidation alone reuses an in-flight first fetch, which predates the imports.
+      const queryKey = ["recent-provider-sessions", serverId];
+      await queryClient.cancelQueries({ queryKey });
+      void queryClient.invalidateQueries({ queryKey });
       return target.signal.aborted ? null : result;
     },
     onSettled: (_data, _error, target) => {
@@ -872,7 +873,7 @@ export function ImportSessionSheet({
     : null;
 
   useEffect(() => {
-    setSelectedKeys(new Set());
+    setSelectedProfiles(new Map());
     // Closing stops queued work, but the host may still be importing one row.
     if (!activeBatch.current) resetBatch();
     return () => {
@@ -881,12 +882,13 @@ export function ImportSessionSheet({
   }, [visible, serverId, workspaceId, scopeCwd, selectedProvider, searchInput, resetBatch]);
 
   const handleToggle = useCallback(
-    (key: string) => {
+    (entry: FetchRecentProviderSessionEntry) => {
       resetBatch();
-      setSelectedKeys((current) => {
-        const next = new Set(current);
-        if (next.has(key)) next.delete(key);
-        else next.add(key);
+      const key = getSessionImportKey(entry);
+      setSelectedProfiles((current) => {
+        const next = new Map(current);
+        if (next.get(key) === entry.providerId) next.delete(key);
+        else next.set(key, entry.providerId);
         return next;
       });
     },
@@ -900,7 +902,7 @@ export function ImportSessionSheet({
       activeBatch.current = controller;
       resetSingle();
       setCompleted(0);
-      setSelectedKeys(new Set());
+      setSelectedProfiles(new Map());
       importBatch({ ...target, signal: controller.signal });
     },
     [importBatch, resetSingle],
@@ -922,7 +924,7 @@ export function ImportSessionSheet({
     if (!result) return;
     startBatch({
       entries: result.failedEntries.map(({ entry }) => entry),
-      providers: result.failedProviders.map(({ provider }) => provider),
+      providers: result.retryProviders,
       previousImports: result.importedKeys,
     });
   }, [result, startBatch]);
@@ -1210,7 +1212,7 @@ export function ImportSessionSheet({
         </Text>
         <Button
           variant="default"
-          disabled={importDisabled || isRefreshing}
+          disabled={importDisabled}
           onPress={handleImportSelected}
           testID="import-session-import-selected"
         >
@@ -1227,7 +1229,6 @@ export function ImportSessionSheet({
     importDisabled,
     handleRetryBatch,
     selectedEntries.length,
-    isRefreshing,
     handleImportSelected,
     onClose,
     t,
@@ -1243,7 +1244,7 @@ export function ImportSessionSheet({
       serverId={serverId}
       entries={visibleEntries}
       disabled={importDisabled}
-      selectedKeys={selectedKeys}
+      isSelected={isSelected}
       onToggle={handleToggle}
       importingSessionKey={importingSessionKey}
       resolveFolder={resolveFolder}

@@ -52,6 +52,7 @@ interface ProjectionOptions {
 
 interface RecentProviderSessionProjectionOptions {
   providerLabel: string;
+  sessionStoreProviderId?: string;
 }
 
 function normalizeThinkingOptionId(value: string | null | undefined): string | null {
@@ -476,6 +477,9 @@ export function toRecentProviderSessionDescriptorPayload(
 ): RecentProviderSessionDescriptorPayload {
   return {
     providerId: session.provider,
+    ...(options.sessionStoreProviderId && options.sessionStoreProviderId !== session.provider
+      ? { sessionStoreProviderId: options.sessionStoreProviderId }
+      : {}),
     providerLabel: options.providerLabel,
     providerHandleId: session.providerHandleId,
     cwd: session.cwd,

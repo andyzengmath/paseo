@@ -622,6 +622,119 @@ describe("ImportSessionSheet", () => {
     expect(onImported).not.toHaveBeenCalled();
   });
 
+  it("imports a shared session through the last profile checked", async () => {
+    const profiles = [
+      createProviderSessionEntry({ providerId: "codex", title: "Default profile" }),
+      createProviderSessionEntry({
+        providerId: "work",
+        sessionStoreProviderId: "codex",
+        title: "Work profile",
+      }),
+    ];
+    const imported: string[] = [];
+    renderSheet(
+      {
+        fetchRecentProviderSessions: async (request) => ({
+          requestId: "list",
+          entries: profiles.filter((entry) => entry.providerId === request?.providers?.[0]),
+        }),
+        importAgent: async (request) => {
+          if (!("providerId" in request)) throw new Error("Expected a provider ID");
+          imported.push(request.providerId);
+          return createImportedAgentSnapshot(request.providerId);
+        },
+      },
+      {
+        snapshot: {
+          supportsSnapshot: true,
+          entries: [createSnapshotEntry("codex"), createSnapshotEntry("work")],
+        },
+      },
+    );
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Default profile" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Work profile" }));
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(1);
+    fireEvent.click(screen.getByText("Import selected"));
+    await screen.findByText("Imported: 1");
+    expect(imported).toEqual(["work"]);
+  });
+
+  it("imports and retries only checked rows while another provider is still loading", async () => {
+    const slow =
+      Promise.withResolvers<Awaited<ReturnType<DaemonClient["fetchRecentProviderSessions"]>>>();
+    const attempted: string[] = [];
+    renderSheet(
+      {
+        fetchRecentProviderSessions: async (request) =>
+          request?.providers?.[0] === "codex"
+            ? slow.promise
+            : { requestId: "list", entries: createPageOfEntries(2) },
+        importAgent: async (request) => {
+          if (!("providerHandleId" in request)) throw new Error("Expected a provider handle");
+          attempted.push(request.providerHandleId);
+          if (attempted.length === 1) throw new Error("Session unavailable");
+          return createImportedAgentSnapshot(request.providerHandleId);
+        },
+      },
+      {
+        snapshot: {
+          supportsSnapshot: true,
+          entries: [createSnapshotEntry("claude"), createSnapshotEntry("codex")],
+        },
+      },
+    );
+
+    try {
+      fireEvent.click(await screen.findByRole("checkbox", { name: "Session 1" }));
+      fireEvent.click(screen.getByText("Import selected"));
+      fireEvent.click(await screen.findByTestId("import-session-retry-batch"));
+      await screen.findByText("Imported: 1");
+      expect(attempted).toEqual(["thread-1", "thread-1"]);
+    } finally {
+      slow.resolve({ requestId: "slow", entries: [] });
+    }
+  });
+
+  it("discards a late first preview that still contains a session imported by Import all", async () => {
+    const preview =
+      Promise.withResolvers<Awaited<ReturnType<DaemonClient["fetchRecentProviderSessions"]>>>();
+    const codex = createProviderSessionEntry({ providerId: "codex", title: "Slow preview" });
+    const imported = new Set<string>();
+    renderSheet(
+      {
+        fetchRecentProviderSessions: async (request) => {
+          const provider = request?.providers?.[0];
+          if (provider === "codex" && request?.limit === 15 && !imported.has("codex")) {
+            return preview.promise;
+          }
+          const entries = provider === "codex" ? [codex] : createPageOfEntries(1);
+          return {
+            requestId: "list",
+            entries: entries.filter((entry) => !imported.has(entry.providerId)),
+          };
+        },
+        importAgent: async (request) => {
+          if (!("providerId" in request)) throw new Error("Expected a provider ID");
+          imported.add(request.providerId);
+          return createImportedAgentSnapshot(request.providerId);
+        },
+      },
+      {
+        snapshot: {
+          supportsSnapshot: true,
+          entries: [createSnapshotEntry("claude"), createSnapshotEntry("codex")],
+        },
+      },
+    );
+
+    fireEvent.click(await screen.findByText("Import all"));
+    await screen.findByText("Imported: 2");
+    preview.resolve({ requestId: "stale", entries: [codex] });
+    await screen.findByText("No recent sessions to import.");
+    expect(screen.queryByText("Slow preview")).toBeNull();
+  });
+
   it("imports older matches for just the active filter and clears selections on scope changes", async () => {
     const imported: string[] = [];
     const fetchRecentProviderSessions = vi.fn<DaemonClient["fetchRecentProviderSessions"]>(
@@ -714,6 +827,34 @@ describe("ImportSessionSheet", () => {
     await screen.findByText("Imported: 1");
     expect(attempted).toEqual(["thread-0", "thread-1", "thread-2", "thread-1"]);
     expect(screen.queryByText("Failed: 1")).toBeNull();
+  });
+
+  it("resumes Import all when retrying a failed short page exposes older sessions", async () => {
+    const entries = createPageOfEntries(2);
+    const imported: string[] = [];
+    let unavailable = true;
+    renderSheet(
+      {
+        fetchRecentProviderSessions: async () => ({
+          requestId: "list",
+          entries: entries.slice(imported.length, imported.length + 1),
+        }),
+        importAgent: async (request) => {
+          if (!("providerHandleId" in request)) throw new Error("Expected a provider handle");
+          if (unavailable) throw new Error("Session unavailable");
+          imported.push(request.providerHandleId);
+          return createImportedAgentSnapshot(request.providerHandleId);
+        },
+      },
+      { snapshot: { supportsSnapshot: true, entries: [createSnapshotEntry("claude")] } },
+    );
+
+    fireEvent.click(await screen.findByText("Import all"));
+    await screen.findByText("Failed: 1");
+    unavailable = false;
+    fireEvent.click(screen.getByTestId("import-session-retry-batch"));
+    await screen.findByText("Imported: 2");
+    expect(imported).toEqual(["thread-0", "thread-1"]);
   });
 
   it("can import older sessions even when the initial preview has no visible rows", async () => {

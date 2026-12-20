@@ -3,7 +3,7 @@ import type {
   FetchRecentProviderSessionEntry,
 } from "@getpaseo/client/internal/daemon-client";
 import {
-  getSessionRowKey,
+  getSessionImportKey,
   MAX_PER_PROVIDER_LIMIT,
 } from "@/components/import-session-sheet-view-model";
 import { toErrorMessage } from "@/utils/error-messages";
@@ -28,6 +28,7 @@ export interface ImportBatchResult {
   importedKeys: ReadonlySet<string>;
   failedEntries: Array<{ entry: FetchRecentProviderSessionEntry; message: string }>;
   failedProviders: Array<{ provider: string; message: string | null }>;
+  retryProviders: string[];
 }
 
 export async function runImportBatch(input: ImportBatchInput): Promise<ImportBatchResult> {
@@ -37,13 +38,14 @@ export async function runImportBatch(input: ImportBatchInput): Promise<ImportBat
     importedKeys,
     failedEntries: [],
     failedProviders: [],
+    retryProviders: [],
   };
   const attempted = new Set<string>();
 
   async function importEntries(entries: readonly FetchRecentProviderSessionEntry[]) {
     for (const entry of entries) {
       if (input.signal?.aborted) return;
-      const key = getSessionRowKey(entry);
+      const key = getSessionImportKey(entry);
       if (importedKeys.has(key) || attempted.has(key)) continue;
       attempted.add(key);
       try {
@@ -85,7 +87,7 @@ export async function runImportBatch(input: ImportBatchInput): Promise<ImportBat
       const full = page.entries.length === MAX_PER_PROVIDER_LIMIT;
       if (result.imported === before) {
         // Failed rows can legitimately remain. Successful rows should disappear.
-        if (full || page.entries.some((entry) => importedKeys.has(getSessionRowKey(entry)))) {
+        if (full || page.entries.some((entry) => importedKeys.has(getSessionImportKey(entry)))) {
           result.failedProviders.push({ provider, message: null });
         }
         break;
@@ -93,5 +95,12 @@ export async function runImportBatch(input: ImportBatchInput): Promise<ImportBat
       if (input.query && !full) break;
     }
   }
+  // Retrying an unfiltered import can expand the scan even after a short page.
+  // A checked selection has no provider scope and must never expand on retry.
+  const incomplete = new Set(result.failedProviders.map(({ provider }) => provider));
+  if (!input.query) {
+    for (const { entry } of result.failedEntries) incomplete.add(entry.providerId);
+  }
+  result.retryProviders = input.providers.filter((provider) => incomplete.has(provider));
   return result;
 }

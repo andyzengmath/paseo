@@ -332,6 +332,7 @@ describe("workspace message schemas", () => {
         entries: [
           {
             providerId: "my-claude",
+            sessionStoreProviderId: "claude",
             providerLabel: "My Claude",
             providerHandleId: "thread-1",
             cwd: "/tmp/repo",
@@ -352,6 +353,7 @@ describe("workspace message schemas", () => {
       entries: [
         {
           providerId: "my-claude",
+          sessionStoreProviderId: "claude",
           providerLabel: "My Claude",
           providerHandleId: "thread-1",
           cwd: "/tmp/repo",
