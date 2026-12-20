@@ -227,7 +227,9 @@ function toSessionSummary(
   const transport = resolveTransport(record, options.isTailscaleEndpoint);
   const metadata = resolveClientMetadata(record);
   const localDesktop =
-    metadata.appKind === "desktop" && (transport === "local_ipc" || transport === "local");
+    metadata.appKind === "desktop" &&
+    (transport === "local_ipc" ||
+      (transport === "local" && record.clientInfo?.isLocalDaemon === true));
   if (localDesktop && options.hostDisplayName) metadata.name = options.hostDisplayName;
   const { remoteIp, ipSource } = resolveObservedIp(record, transport);
   const deviceKey = record.clientId ? `client:${record.principalId}:${record.clientId}` : undefined;

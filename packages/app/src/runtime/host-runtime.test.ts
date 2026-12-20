@@ -4297,6 +4297,55 @@ describe("HostRuntimeStore", () => {
     store.syncHosts([]);
   });
 
+  it("keeps additions and removals made while a shared rename is saving", async () => {
+    const host = makeHost({ label: "DEV-PC" });
+    const removed = makeHost({
+      serverId: "srv_old",
+      connections: [{ id: "direct:old:6767", type: "directTcp", endpoint: "old:6767" }],
+    });
+    const storage = createMemoryHostRuntimeStorage({
+      "@paseo:daemon-registry": JSON.stringify([host, removed]),
+      "@paseo:e2e": "1",
+    });
+    const store = new HostRuntimeStore({
+      storage,
+      deps: makeDeps({}, []),
+      revokePushNotifications: async () => {},
+    });
+    await store.boot();
+    const started = createDeferred<void>();
+    const resume = createDeferred<void>();
+    const write = storage.setItem;
+    storage.setItem = async (key, value) => {
+      storage.setItem = write;
+      started.resolve();
+      await resume.promise;
+      await write(key, value);
+    };
+    try {
+      const rename = store.applyServerInfo(host.serverId, {
+        status: "server_info",
+        serverId: host.serverId,
+        hostname: "DEV-PC",
+        version: null,
+        hostDisplayName: "Work laptop",
+        features: { sharedHostName: true },
+      });
+      await started.promise;
+      const add = store.upsertDirectConnection({ serverId: "srv_new", endpoint: "new:6767" });
+      const remove = store.removeHost(removed.serverId);
+      resume.resolve();
+      await Promise.all([rename, add, remove]);
+      const expected = [{ serverId: host.serverId, label: "Work laptop" }, { serverId: "srv_new" }];
+      expect(store.getHosts()).toMatchObject(expected);
+      expect(JSON.parse((await storage.getItem("@paseo:daemon-registry")) ?? "[]")).toMatchObject(
+        expected,
+      );
+    } finally {
+      store.syncHosts([]);
+    }
+  });
+
   it("tracks connection status transitions independently of agent panels", async () => {
     useHostRuntimeClock();
     const host = makeHost({
@@ -5298,12 +5347,13 @@ describe("HostRuntimeStore", () => {
   });
 
   it("keeps a pre-existing private host label when a shared name arrives", async () => {
-    const store = createPairingStore();
-    await store.upsertDirectConnection({
-      serverId: "srv_test",
-      endpoint: "lan:6767",
-      label: "My PC",
+    const store = createPairingStore({
+      storage: createMemoryHostRuntimeStorage({
+        "@paseo:daemon-registry": JSON.stringify([makeHost({ label: "My PC" })]),
+        "@paseo:e2e": "1",
+      }),
     });
+    await store.boot();
     await store.applyServerInfo("srv_test", {
       status: "server_info",
       serverId: "srv_test",
@@ -5314,6 +5364,126 @@ describe("HostRuntimeStore", () => {
     });
     expect(store.getHosts()[0]?.label).toBe("My PC");
     store.syncHosts([]);
+  });
+
+  it("keeps saved hosts readable by older builds and respects aliases edited there", async () => {
+    const host = makeHost({ label: "DEV-PC", connections: [directA] });
+    const { store, storage } = await bootWithRegistry(JSON.stringify([host]));
+    try {
+      await store.renameHost(host.serverId, "Office", "shared");
+    } finally {
+      store.syncHosts([]);
+    }
+
+    // The pre-sharing app rejects the entire profile if it has any extra fields.
+    const [saved] = (await readRegistry(storage)) as HostProfile[];
+    expect(saved).not.toHaveProperty("labelSource");
+    expect(saved.label).toBe("Office");
+    await storage.setItem(REGISTRY_KEY, JSON.stringify([{ ...saved, label: "My laptop" }]));
+
+    const restored = createPairingStore({ storage });
+    try {
+      await restored.boot();
+      await restored.applyServerInfo(host.serverId, {
+        status: "server_info",
+        serverId: host.serverId,
+        hostname: "DEV-PC",
+        version: null,
+        hostDisplayName: "Home",
+        features: { sharedHostName: true },
+      });
+      expect(restored.getHosts()[0]?.label).toBe("My laptop");
+    } finally {
+      restored.syncHosts([]);
+    }
+  });
+
+  it("still follows shared names after a private rename fails to save and the app restarts", async () => {
+    const host = makeHost({ connections: [directA] });
+    const { store, storage } = await bootWithRegistry(JSON.stringify([host]));
+    const write = storage.setItem;
+    try {
+      await store.renameHost(host.serverId, "Office", "shared");
+      storage.setItem = async (key, value) => {
+        if (key === REGISTRY_KEY) throw new Error("disk full");
+        await write(key, value);
+      };
+      await expect(store.renameHost(host.serverId, "My laptop")).rejects.toThrow("disk full");
+    } finally {
+      storage.setItem = write;
+      store.syncHosts([]);
+    }
+
+    const restored = createPairingStore({ storage });
+    try {
+      await restored.boot();
+      expect(restored.getHosts()[0]?.label).toBe("Office");
+      await restored.applyServerInfo(host.serverId, {
+        status: "server_info",
+        serverId: host.serverId,
+        hostname: "DEV-PC",
+        version: null,
+        hostDisplayName: "Home",
+        features: { sharedHostName: true },
+      });
+      expect(restored.getHosts()[0]?.label).toBe("Home");
+    } finally {
+      restored.syncHosts([]);
+    }
+  });
+
+  it("follows the first shared name after pairing, restart and an OS hostname change", async () => {
+    const storage = createMemoryHostRuntimeStorage({ "@paseo:e2e": "1" });
+    const first = createPairingStore({
+      storage,
+      hostname: "DEV-PC",
+      serverIdForHost: (host) => host.serverId || "srv_direct",
+    });
+    answerHostConfirmations(first, true);
+    try {
+      await first.beginLinkPairing().submit(encodeOfferUrl(makeOffer()));
+      await first.probeAndUpsertDirectConnection({ endpoint: "lan:6767" });
+      await first.upsertConnectionFromListen({
+        serverId: "srv_local",
+        listenAddress: "localhost:6767",
+        hostname: "DEV-PC",
+      });
+      await first.upsertDirectConnection({
+        serverId: "srv_alias",
+        endpoint: "other:6767",
+        label: "NEW-PC",
+      });
+    } finally {
+      first.syncHosts([]);
+    }
+    const restored = createPairingStore({ storage });
+    try {
+      await restored.boot();
+      expect(restored.getHosts().map((host) => host.label)).toEqual([
+        "DEV-PC",
+        "DEV-PC",
+        "DEV-PC",
+        "NEW-PC",
+      ]);
+      for (const serverId of ["srv_offer", "srv_direct", "srv_local", "srv_alias"]) {
+        await restored.applyServerInfo(serverId, {
+          status: "server_info",
+          serverId,
+          hostname: "NEW-PC",
+          version: null,
+          hostDisplayName: `Work ${serverId}`,
+          features: { sharedHostName: true },
+        });
+      }
+      expect(restored.getHosts().map((host) => host.label)).toEqual([
+        "Work srv_offer",
+        "Work srv_direct",
+        "Work srv_local",
+        "NEW-PC",
+      ]);
+    } finally {
+      restored.syncHosts([]);
+    }
   });
 
   it("renameHost updates label in memory", async () => {
@@ -8290,7 +8460,7 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
     const unavailableOrigin = () => {
       throw new Error("No origin host in this test");
     };
-    const socketConfig = buildRuntimeClientConfig({
+    const socketConfig = await buildRuntimeClientConfig({
       host,
       connection: { id: "socket:/tmp/owner.sock", type: "directSocket", path: "/tmp/owner.sock" },
       clientId: "cid_owner_ipc",
@@ -8298,7 +8468,7 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
       getConnectedOrigin: unavailableOrigin,
       getDeviceKeyStore: throwingKeyStore,
     });
-    const pipeConfig = buildRuntimeClientConfig({
+    const pipeConfig = await buildRuntimeClientConfig({
       host,
       connection: {
         id: "pipe:\\\\.\\pipe\\paseo-owner-123",
@@ -8310,7 +8480,7 @@ describe("HostRuntimeStore initial connection hint bootstrap", () => {
       getConnectedOrigin: unavailableOrigin,
       getDeviceKeyStore: throwingKeyStore,
     });
-    const tcpConfig = buildRuntimeClientConfig({
+    const tcpConfig = await buildRuntimeClientConfig({
       host,
       connection: { id: "direct:lan:6767", type: "directTcp", endpoint: "lan:6767" },
       clientId: "cid_owner_ipc",

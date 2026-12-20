@@ -45,6 +45,8 @@ import {
   upsertHostConnectionInProfiles,
   registryHasConnection,
   relayConnectionFromOffer,
+  StoredHostLabelSourcesSchema,
+  writeHostLabelSources,
   writeHostRegistry,
   type HostConnection,
   type HostProfile,
@@ -72,12 +74,16 @@ import { ConnectionOfferSchema, type ConnectionOffer } from "@getpaseo/protocol/
 import { HostConfirmations, type HostConfirmationRequest } from "./host-confirmation";
 import { shouldUseDesktopDaemon } from "@/desktop/daemon/desktop-daemon";
 import { isWeb } from "@/constants/platform";
-import { connectToDaemon, getConnectionHelloRejection } from "@/utils/test-daemon-connection";
+import {
+  connectToDaemon,
+  getConnectionHelloRejection,
+  resolveConnectionClientIdentity,
+} from "@/utils/test-daemon-connection";
 import { canRecoverWithPassword } from "@/hosts/host-refusal";
 import { RefusedInviteMemory } from "./refused-invite-memory";
 import { getOrCreateClientId } from "@/utils/client-id";
 import { z } from "zod";
-import { readValidatedString } from "@/storage/validated-storage";
+import { readValidatedJson, readValidatedString } from "@/storage/validated-storage";
 import {
   isLocalIpcConnection,
   orderConnectionsForProbe,
@@ -263,7 +269,7 @@ export interface HostRuntimeControllerDeps {
     connection: HostConnection;
     clientId: string;
     runtimeGeneration: number;
-  }) => DaemonClient;
+  }) => DaemonClient | Promise<DaemonClient>;
   connectToDaemon: (input: {
     host: HostProfile;
     connection: HostConnection;
@@ -740,7 +746,7 @@ function buildRuntimeClientTransportConfig(input: {
   };
 }
 
-export function buildRuntimeClientConfig(input: {
+export async function buildRuntimeClientConfig(input: {
   host: HostProfile;
   connection: HostConnection;
   clientId: string;
@@ -748,9 +754,9 @@ export function buildRuntimeClientConfig(input: {
   capabilities?: DaemonClientConfig["capabilities"];
   getConnectedOrigin: (serverId: string) => DaemonClient;
   getDeviceKeyStore?: () => DeviceKeyStore;
-}): DaemonClientConfig {
+}): Promise<DaemonClientConfig> {
   const { host, connection, clientId, runtimeGeneration } = input;
-  const appIdentity = resolveAppClientIdentity();
+  const appIdentity = await resolveConnectionClientIdentity(connection, host.serverId);
   const base = {
     suppressSendErrors: true,
     clientId,
@@ -801,9 +807,9 @@ function createDefaultDeps(
   };
 
   return {
-    createClient: ({ host, connection, clientId, runtimeGeneration }) =>
+    createClient: async ({ host, connection, clientId, runtimeGeneration }) =>
       new DaemonClient(
-        buildRuntimeClientConfig({
+        await buildRuntimeClientConfig({
           host,
           connection,
           clientId,
@@ -1349,7 +1355,7 @@ export class HostRuntimeController {
     };
 
     const finalizeProbeCycle = async (): Promise<void> => {
-      if (remaining > 0 || !this.isCurrentProbeRequest(requestVersion)) {
+      if (!this.isCurrentProbeRequest(requestVersion)) {
         return;
       }
 
@@ -1420,11 +1426,8 @@ export class HostRuntimeController {
     await new Promise<void>((resolve) => {
       const settleProbe = (): void => {
         remaining -= 1;
-        void finalizeProbeCycle().finally(() => {
-          if (remaining === 0) {
-            resolve();
-          }
-        });
+        // Only the last probe can settle the cycle, after any async client switch finishes.
+        if (remaining === 0) resolve(finalizeProbeCycle());
       };
 
       for (const connection of connectionsToProbe) {
@@ -1908,12 +1911,12 @@ export class HostRuntimeController {
 
     const client =
       existingClient ??
-      this.deps.createClient({
+      (await this.deps.createClient({
         host: this.host,
         connection,
         clientId,
         runtimeGeneration: nextGeneration,
-      });
+      }));
     client.setReconnectEnabled(true);
 
     if (!this.isSwitchStillValid(requestVersion, expectedProbeVersion)) {
@@ -1952,12 +1955,16 @@ export class HostRuntimeController {
     expectedProbeVersion?: number;
   }): Promise<void> {
     const { connection, clientId, nextGeneration, requestVersion, expectedProbeVersion } = input;
-    const replacement = this.deps.createClient({
+    const replacement = await this.deps.createClient({
       host: this.host,
       connection,
       clientId,
       runtimeGeneration: nextGeneration,
     });
+    if (!this.isSwitchStillValid(requestVersion, expectedProbeVersion)) {
+      await this.abortSwitchWithClient(replacement);
+      return;
+    }
     replacement.setReconnectEnabled(false);
     try {
       await replacement.connect();
@@ -2125,6 +2132,7 @@ export class HostRuntimeController {
 }
 
 const REGISTRY_STORAGE_KEY = "@paseo:daemon-registry";
+const LABEL_SOURCES_STORAGE_KEY = `${REGISTRY_STORAGE_KEY}:label-sources`;
 const LOCALHOST_FALLBACK_ENDPOINT = "localhost:6767";
 const DEFAULT_LOCALHOST_BOOTSTRAP_TIMEOUT_MS = 2500;
 const DEFAULT_PASSWORD_SUBMIT_TIMEOUT_MS = 10_000;
@@ -2243,7 +2251,8 @@ export class HostRuntimeStore {
   private hostRegistryLoaded = false;
   private hosts: HostProfile[] = [];
   private unreadableHosts: UnreadableHostEntries = { hosts: [], connectionsByServerId: new Map() };
-  private hostAppearanceMutationTail: Promise<void> = Promise.resolve();
+  private registryWriteTail: Promise<void> = Promise.resolve();
+  private savedLabelSources = "{}";
   private hostRegistryStatus: HostRegistryStatus = "loading";
   private deps: HostRuntimeControllerDeps;
   private lastConnectionStatusByServer = new Map<string, HostRuntimeConnectionStatus>();
@@ -2382,8 +2391,17 @@ export class HostRuntimeStore {
     try {
       const stored = await this.readStoredRegistry();
       if (stored) {
+        const labelSources = await readValidatedJson(
+          this.storage,
+          LABEL_SOURCES_STORAGE_KEY,
+          StoredHostLabelSourcesSchema,
+        ).catch((error) => {
+          console.error("[HostRuntime] Failed to load host label sources", error);
+          return null;
+        });
+        this.savedLabelSources = JSON.stringify(labelSources ?? {});
         // An entry this build can't read skips only that host or connection, and stays stored.
-        const registry = readHostRegistry(stored);
+        const registry = readHostRegistry(stored, labelSources);
         this.unreadableHosts = registry.unreadable;
         // COMPAT(connectionPassword): added in v0.9.1, remove after 2027-03-24 with stored-password migration.
         if (registry.movedConnectionPassword) {
@@ -2653,7 +2671,8 @@ export class HostRuntimeStore {
     });
     const profile = await this.upsertHostConnection({
       serverId,
-      label: input.label ?? hostname ?? undefined,
+      label: input.label,
+      hostname,
       password: input.password,
       clearPassword: Boolean(input.invite && !input.password),
       enrolled: Boolean(input.invite),
@@ -2790,7 +2809,7 @@ export class HostRuntimeStore {
 
   private async upsertConnectionFromOffer(
     offer: ConnectionOffer,
-    label?: string,
+    hostname?: string,
     password?: string,
     options?: { clearPassword?: boolean; enrolled?: boolean },
   ): Promise<HostProfile> {
@@ -2800,7 +2819,7 @@ export class HostRuntimeStore {
     }
     const profile = await this.upsertHostConnection({
       serverId: offer.serverId,
-      label,
+      hostname,
       clearPassword: options?.clearPassword,
       enrolled: options?.enrolled,
       connection,
@@ -2879,7 +2898,7 @@ export class HostRuntimeStore {
     }
     return this.upsertHostConnection({
       serverId,
-      label: input.hostname ?? undefined,
+      hostname: input.hostname,
       connection,
       preferConnection: input.prefer,
     });
@@ -2907,7 +2926,7 @@ export class HostRuntimeStore {
   renameHost(
     serverId: string,
     label: string,
-    labelSource: HostProfile["labelSource"] = "custom",
+    labelSource: "shared" | "custom" = "custom",
   ): Promise<void> {
     return this.updateHostAppearance(serverId, (host) =>
       host.label === label && host.labelSource === labelSource
@@ -2992,25 +3011,14 @@ export class HostRuntimeStore {
     serverId: string,
     apply: (host: HostProfile) => HostProfile,
   ): Promise<void> {
-    const update = this.hostAppearanceMutationTail.then(() =>
-      this.applyHostAppearance(serverId, apply),
-    );
-    this.hostAppearanceMutationTail = update.catch(() => undefined);
-    return update;
-  }
-
-  private async applyHostAppearance(
-    serverId: string,
-    apply: (host: HostProfile) => HostProfile,
-  ): Promise<void> {
-    const current = this.hosts.find((host) => host.serverId === serverId);
-    if (!current) return;
-    const updated = apply(current);
-    if (updated === current) return;
-    const updatedAt = new Date().toISOString();
-    const next = this.hosts.map((host) => (host === current ? { ...updated, updatedAt } : host));
-    await this.persistHosts(next);
-    this.setHostsAndSync(next);
+    return this.persistHosts((hosts) => {
+      const current = hosts.find((host) => host.serverId === serverId);
+      if (!current) return hosts;
+      const updated = apply(current);
+      if (updated === current) return hosts;
+      const updatedAt = new Date().toISOString();
+      return hosts.map((host) => (host === current ? { ...updated, updatedAt } : host));
+    });
   }
 
   async removeHost(serverId: string): Promise<void> {
@@ -3055,6 +3063,7 @@ export class HostRuntimeStore {
   private async upsertHostConnection(input: {
     serverId: string;
     label?: string;
+    hostname?: string | null;
     password?: string;
     clearPassword?: boolean;
     enrolled?: boolean;
@@ -3067,6 +3076,7 @@ export class HostRuntimeStore {
       profiles: this.hosts,
       serverId: input.serverId,
       label: input.label,
+      hostname: input.hostname,
       connection: input.connection,
       preferConnection: input.preferConnection,
       password: input.password,
@@ -3090,9 +3100,7 @@ export class HostRuntimeStore {
           ])
         : undefined,
     });
-    void this.persistHosts().catch((error) =>
-      console.error("[HostRuntime] Failed to persist host registry", error),
-    );
+    await this.persistHosts();
     const profile = next.find((daemon) => daemon.serverId === input.serverId);
     if (!profile) {
       throw new Error(`Host ${input.serverId} was not inserted`);
@@ -3115,11 +3123,43 @@ export class HostRuntimeStore {
     this.emitHostList();
   }
 
-  private async persistHosts(hosts = this.hosts): Promise<void> {
-    await this.storage.setItem(
-      REGISTRY_STORAGE_KEY,
-      JSON.stringify(writeHostRegistry(hosts, this.unreadableHosts)),
-    );
+  private persistHosts(edit?: (hosts: HostProfile[]) => HostProfile[]): Promise<void> {
+    const save = async (): Promise<void> => {
+      const before = this.hosts;
+      const next = edit ? edit(before) : before;
+      if (edit && next === before) return;
+      await this.writeRegistry(next);
+      // Appearance edits publish only after saving. Pairing and removal update memory
+      // immediately, so merge into the live registry before their queued saves run.
+      if (edit) {
+        const merged = this.hosts === before ? next : edit(this.hosts);
+        if (merged !== this.hosts) this.setHostsAndSync(merged);
+      }
+    };
+    const write = this.registryWriteTail.then(save);
+    this.registryWriteTail = write.catch(() => undefined);
+    return write;
+  }
+
+  private async writeRegistry(hosts: HostProfile[]): Promise<void> {
+    const registry = JSON.stringify(writeHostRegistry(hosts, this.unreadableHosts));
+    const sources = JSON.stringify(writeHostLabelSources(hosts));
+    if (sources === this.savedLabelSources) {
+      return this.storage.setItem(REGISTRY_STORAGE_KEY, registry);
+    }
+    // Commit the visible label last. Otherwise a failed rename can look like an older app's edit.
+    await this.storage.setItem(LABEL_SOURCES_STORAGE_KEY, sources);
+    try {
+      await this.storage.setItem(REGISTRY_STORAGE_KEY, registry);
+      this.savedLabelSources = sources;
+    } catch (error) {
+      await this.storage
+        .setItem(LABEL_SOURCES_STORAGE_KEY, this.savedLabelSources)
+        .catch((rollbackError) => {
+          console.error("[HostRuntime] Failed to restore host label sources", rollbackError);
+        });
+      throw error;
+    }
   }
 
   /**
@@ -3269,7 +3309,9 @@ export class HostRuntimeStore {
         });
         if (next !== this.hosts) {
           this.setHostsAndSync(next);
-          void this.persistHosts();
+          void this.persistHosts().catch((error) =>
+            console.error("[HostRuntime] Failed to persist discovered host", error),
+          );
         }
         if (!this.fleetDirectoryDemand.has(target.serverId))
           this.fleetDirectoryDemand.set(

@@ -28,6 +28,11 @@ describe("buildConnectedClientsSnapshot", () => {
     const { sessions } = buildConnectedClientsSnapshot(
       [
         makeRecord({ sessionId: "local", clientInfo: desktop }),
+        makeRecord({
+          sessionId: "ssh",
+          clientInfo: desktop,
+          identity: { transport: "direct", peer: "loopback" },
+        }),
         makeRecord({ sessionId: "via", clientInfo: desktop, viaSessionId: "gateway" }),
         makeRecord({
           sessionId: "relay",
@@ -40,6 +45,7 @@ describe("buildConnectedClientsSnapshot", () => {
     );
     expect(sessions.map((session) => session.name)).toEqual([
       "Work laptop",
+      "Other PC",
       "Other PC",
       "Other PC",
       "Edge",

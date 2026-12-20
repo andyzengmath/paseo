@@ -82,11 +82,18 @@ export type HostConnection =
 
 export type HostLifecycle = Record<string, never>;
 
+const HostLabelSourceSchema = z.enum(["automatic", "shared", "custom"]);
+
+export const StoredHostLabelSourcesSchema = z.record(
+  z.string(),
+  z.object({ createdAt: z.string(), label: z.string(), source: HostLabelSourceSchema }),
+);
+
 export interface HostProfile {
   serverId: string;
   password?: string;
   label: string;
-  labelSource?: "shared" | "custom";
+  labelSource?: z.infer<typeof HostLabelSourceSchema>;
   appearance: HostAppearance;
   lifecycle: HostLifecycle;
   connections: HostConnection[];
@@ -285,6 +292,7 @@ function hasProfileChanged(input: {
   password?: string;
   createdAt: string;
   label: string;
+  labelSource: HostProfile["labelSource"];
   preferredConnectionId: string;
   lifecycle: HostLifecycle;
   connections: HostConnection[];
@@ -296,6 +304,7 @@ function hasProfileChanged(input: {
     input.password !== previous.password ||
     input.createdAt !== previous.createdAt ||
     input.label !== previous.label ||
+    input.labelSource !== previous.labelSource ||
     input.preferredConnectionId !== previous.preferredConnectionId ||
     !hostLifecycleEquals(previous.lifecycle, input.lifecycle) ||
     connections.length !== previous.connections.length ||
@@ -328,10 +337,22 @@ function resolveUpsertedHostPassword(input: {
   return input.password || (input.identityReplaced ? undefined : input.savedPassword);
 }
 
+function initialHostLabel(input: {
+  serverId: string;
+  label?: string;
+  hostname?: string | null;
+}): Pick<HostProfile, "label" | "labelSource"> {
+  const alias = input.label?.trim();
+  return alias
+    ? { label: alias, labelSource: "custom" }
+    : { label: input.hostname?.trim() || input.serverId, labelSource: "automatic" };
+}
+
 export function upsertHostConnectionInProfiles(input: {
   profiles: HostProfile[];
   serverId: string;
   label?: string;
+  hostname?: string | null;
   connection: HostConnection;
   preferConnection?: boolean;
   password?: string;
@@ -346,8 +367,7 @@ export function upsertHostConnectionInProfiles(input: {
   const now = input.now ?? new Date().toISOString();
   const password = input.password;
   const normalizedConnection = input.connection;
-  const labelTrimmed = input.label?.trim() ?? "";
-  const derivedLabel = labelTrimmed || serverId;
+  const initialLabel = initialHostLabel({ serverId, label: input.label, hostname: input.hostname });
   const existing = input.profiles;
   const matchingIndexes = existing.reduce<number[]>((matches, daemon, index) => {
     if (
@@ -367,7 +387,7 @@ export function upsertHostConnectionInProfiles(input: {
     const profile: HostProfile = {
       serverId,
       ...(password ? { password } : {}),
-      label: derivedLabel,
+      ...initialLabel,
       appearance: defaultHostAppearance(),
       lifecycle: defaultLifecycle(),
       connections: [normalizedConnection],
@@ -410,8 +430,10 @@ export function upsertHostConnectionInProfiles(input: {
     identityReplaced,
   });
   const nextLifecycle = prev.lifecycle;
-  const isPlaceholderLabel = !prev.labelSource && prev.label === prev.serverId;
-  const nextLabel = isPlaceholderLabel ? derivedLabel : prev.label;
+  const isPlaceholderLabel =
+    (!prev.labelSource || prev.labelSource === "automatic") && prev.label === prev.serverId;
+  const nextLabel = isPlaceholderLabel ? initialLabel.label : prev.label;
+  const nextLabelSource = isPlaceholderLabel ? initialLabel.labelSource : prev.labelSource;
   const keepsPreviousPreference =
     !input.preferConnection &&
     Boolean(prev.preferredConnectionId) &&
@@ -430,6 +452,7 @@ export function upsertHostConnectionInProfiles(input: {
     password: nextPassword,
     createdAt: nextCreatedAt,
     label: nextLabel,
+    labelSource: nextLabelSource,
     preferredConnectionId: nextPreferredConnectionId,
     lifecycle: nextLifecycle,
     connections: nextConnections,
@@ -444,6 +467,7 @@ export function upsertHostConnectionInProfiles(input: {
     ...(nextPassword ? { password: nextPassword } : {}),
     serverId,
     label: nextLabel,
+    labelSource: nextLabelSource,
     lifecycle: nextLifecycle,
     connections: nextConnections,
     preferredConnectionId: nextPreferredConnectionId,
@@ -621,7 +645,7 @@ const StoredHostProfileSchema = z.strictObject({
   serverId: z.string().trim().min(1),
   password: z.string().optional(),
   label: z.string().optional(),
-  labelSource: z.enum(["shared", "custom"]).optional(),
+  labelSource: HostLabelSourceSchema.optional(),
   appearance: HostAppearanceSchema.optional(),
   lifecycle: z.strictObject({}).optional(),
   // Read one by one, so a connection kind another build wrote skips only that connection.
@@ -766,7 +790,10 @@ export interface UnreadableHostEntries {
   connectionsByServerId: Map<string, unknown[]>;
 }
 
-export function readHostRegistry(stored: unknown[]): {
+export function readHostRegistry(
+  stored: unknown[],
+  labelSources?: z.infer<typeof StoredHostLabelSourcesSchema> | null,
+): {
   hosts: HostProfile[];
   unreadable: UnreadableHostEntries;
   // COMPAT(connectionPassword): added in v0.9.1, remove after 2027-03-24 with stored-password migration.
@@ -781,7 +808,13 @@ export function readHostRegistry(stored: unknown[]): {
       unreadable.hosts.push(entry);
       continue;
     }
-    hosts.push(read.profile);
+    const { profile } = read;
+    const saved = labelSources?.[profile.serverId];
+    if (!profile.labelSource && saved?.createdAt === profile.createdAt) {
+      // An older app can rename the host without updating its label source.
+      profile.labelSource = saved.label === profile.label ? saved.source : "custom";
+    }
+    hosts.push(profile);
     if (read.unreadableConnections.length > 0) {
       unreadable.connectionsByServerId.set(read.profile.serverId, read.unreadableConnections);
     }
@@ -790,12 +823,23 @@ export function readHostRegistry(stored: unknown[]): {
   return { hosts, unreadable, movedConnectionPassword };
 }
 
+export function writeHostLabelSources(
+  hosts: HostProfile[],
+): z.infer<typeof StoredHostLabelSourcesSchema> {
+  return Object.fromEntries(
+    hosts.flatMap(({ serverId, createdAt, label, labelSource }) =>
+      labelSource ? [[serverId, { createdAt, label, source: labelSource }]] : [],
+    ),
+  );
+}
+
 export function writeHostRegistry(
   hosts: HostProfile[],
   unreadable: UnreadableHostEntries,
 ): unknown[] {
   const savedServerIds = new Set(hosts.map((host) => host.serverId));
-  const written: unknown[] = hosts.map((host) => {
+  // Older builds reject the whole profile for an unknown field. Store label sources separately.
+  const written: unknown[] = hosts.map(({ labelSource: _labelSource, ...host }) => {
     const kept = unreadable.connectionsByServerId.get(host.serverId);
     return kept ? { ...host, connections: [...host.connections, ...kept] } : host;
   });

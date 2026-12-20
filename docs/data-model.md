@@ -728,6 +728,10 @@ password, so never remove it. Read each host and connection on its own, skip the
 can't read, and write them back on every save. A value that isn't a JSON array is copied to
 `@paseo:daemon-registry:unreadable` before the next save overwrites it.
 
+Keep label sources in `@paseo:daemon-registry:label-sources`. Older builds reject a whole host
+profile if it has an extra field. Match the saved label and profile creation time before reusing
+its source so a downgrade can rename or re-pair a host without losing a private alias.
+
 ### Draft Store
 
 **AsyncStorage key:** `paseo-drafts` (version 2)

@@ -26,6 +26,8 @@ export const HelloClientInfoSchema = z.object({
   platform: HelloClientPlatformSchema.optional(),
   // Optional additive wire fields; older clients omit them and older daemons ignore unknown keys.
   appKind: z.string().max(32).optional(),
+  // Display hint only. A forwarded TCP connection also arrives from loopback.
+  isLocalDaemon: z.boolean().optional(),
   osName: z.string().max(48).optional(),
   osVersion: z.string().max(48).optional(),
   deviceModel: z.string().max(96).optional(),

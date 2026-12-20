@@ -44,7 +44,7 @@ describe("daemon.clients.list", () => {
     const desktop = createHostClient(address, {
       clientId: "desktop",
       clientType: "browser",
-      clientInfo: { appKind: "desktop", name: "DEV-PC", platform: "windows" },
+      clientInfo: { appKind: "desktop", name: "DEV-PC", platform: "windows", isLocalDaemon: true },
     });
     const phone = createHostClient(address, {
       clientId: "phone",

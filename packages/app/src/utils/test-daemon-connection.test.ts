@@ -191,6 +191,46 @@ describe("test-daemon-connection connectToDaemon", () => {
     expect(probe.createdConfigs()[0]?.transportFactory).toBeUndefined();
   });
 
+  it("identifies only the desktop's own daemon on loopback TCP", async () => {
+    const { buildClientConfig } = await import("./test-daemon-connection");
+    const { resolveDesktopClientIdentity } = await import("@/devices/client-info-parsers");
+    vi.stubGlobal("window", {
+      paseoDesktop: {
+        invoke: async () => ({
+          status: "running",
+          serverId: "srv_local",
+          listen: "127.0.0.1:6767",
+        }),
+      },
+    });
+    const deps = {
+      ...probe.deps,
+      resolveClientIdentity: () => resolveDesktopClientIdentity({ deviceName: "Work PC" }),
+    };
+    const tcp = {
+      id: "direct:localhost:6767",
+      type: "directTcp" as const,
+      endpoint: "localhost:6767",
+    };
+    try {
+      const local = await buildClientConfig(tcp, "srv_local", {}, deps);
+      const forwarded = await buildClientConfig(tcp, "srv_remote", {}, deps);
+      const probeLocal = await buildClientConfig(tcp, undefined, {}, deps);
+      const probeForwarded = await buildClientConfig(
+        { id: "direct:localhost:7000", type: "directTcp", endpoint: "localhost:7000" },
+        undefined,
+        {},
+        deps,
+      );
+      expect(local.clientInfo?.isLocalDaemon).toBe(true);
+      expect(forwarded.clientInfo?.isLocalDaemon).toBeUndefined();
+      expect(probeLocal.clientInfo?.isLocalDaemon).toBe(true);
+      expect(probeForwarded.clientInfo?.isLocalDaemon).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the bundle cache factory on a probe client that the host runtime can adopt", async () => {
     const { connectToDaemon } = await import("./test-daemon-connection");
     const createPluginClientBundleStore = () => ({

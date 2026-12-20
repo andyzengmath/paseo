@@ -83,7 +83,7 @@ isolatedHostTest(
     const desktop = createHostClient(endpoint, {
       clientId: "desktop",
       clientType: "browser",
-      clientInfo: { appKind: "desktop", name: "DEV-PC" },
+      clientInfo: { appKind: "desktop", name: "DEV-PC", isLocalDaemon: true },
     });
     try {
       await desktop.connect();

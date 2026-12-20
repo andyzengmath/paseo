@@ -8,7 +8,8 @@ import {
   type DaemonHelloRejection,
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonClientConfig, DeviceKeyStore } from "@getpaseo/client/internal/daemon-client";
-import type { HostConnection } from "@/types/host-connection";
+import { connectionFromListen, type HostConnection } from "@/types/host-connection";
+import { isLoopbackEndpoint } from "@/hosts/connection-display";
 import { createAppFrameCodecs } from "@/runtime/frame-codecs";
 import { createAppWebSocketFactory } from "@/runtime/websocket-factory";
 import { createHostLogger } from "@/runtime/host-logger";
@@ -17,6 +18,7 @@ import { getAppDeviceKeyStore } from "@/devices/device-key-store";
 import { getOrCreateClientId } from "./client-id";
 import { resolveAppVersion } from "./app-version";
 import { resolveAppClientIdentity } from "@/devices/client-info";
+import type { AppClientIdentity } from "@/devices/client-info-parsers";
 import {
   buildDaemonWebSocketUrl,
   buildRelayWebSocketUrl,
@@ -26,7 +28,10 @@ import {
   buildDesktopDaemonTransportUrl,
   createDesktopDaemonTransportFactory,
 } from "@/desktop/daemon/desktop-daemon-transport";
-import type { DesktopDaemonTransportTarget } from "@/desktop/daemon/desktop-daemon";
+import {
+  getDesktopDaemonStatus,
+  type DesktopDaemonTransportTarget,
+} from "@/desktop/daemon/desktop-daemon";
 
 export interface DaemonProbeClient {
   readonly lastError: string | null;
@@ -180,6 +185,35 @@ export function getConnectionAuthFailureReason(error: unknown): DaemonAuthFailur
   return getDaemonAuthFailureReason(error);
 }
 
+export async function resolveConnectionClientIdentity(
+  connection: HostConnection,
+  serverId: string | undefined,
+  resolveIdentity = resolveAppClientIdentity,
+): Promise<AppClientIdentity> {
+  const identity = resolveIdentity();
+  if (
+    identity.clientInfo.appKind !== "desktop" ||
+    connection.type !== "directTcp" ||
+    !isLoopbackEndpoint(connection.endpoint)
+  )
+    return identity;
+
+  const status = await getDesktopDaemonStatus().catch((error) => {
+    console.warn("[HostRuntime] Failed to identify the local desktop daemon", error);
+    return null;
+  });
+  if (!status?.serverId || status.status !== "running") return identity;
+  // Initial probes have no server id yet. Only claim the desktop's own listener in that case.
+  const listener = !serverId && status.listen ? connectionFromListen(status.listen) : null;
+  const local = serverId
+    ? serverId === status.serverId
+    : listener?.type === "directTcp" &&
+      listener.id === connectionFromListen(connection.endpoint)?.id;
+  return local
+    ? { ...identity, clientInfo: { ...identity.clientInfo, isLocalDaemon: true } }
+    : identity;
+}
+
 interface ClientConfigOptions {
   capabilities?: DaemonClientConfig["capabilities"];
   trace?: DaemonClientConfig["trace"];
@@ -245,7 +279,11 @@ export async function buildClientConfig(
   const base = buildBaseClientConfig({
     clientId,
     deviceKeyStore: isLocalIpcConnection(connection) ? undefined : deps.getDeviceKeyStore?.(),
-    appIdentity: (deps.resolveClientIdentity ?? resolveAppClientIdentity)(),
+    appIdentity: await resolveConnectionClientIdentity(
+      connection,
+      serverId,
+      deps.resolveClientIdentity,
+    ),
     appVersion: deps.resolveAppVersion(),
     connection,
     desktopTransportFactory,
